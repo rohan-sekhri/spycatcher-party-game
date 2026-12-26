@@ -21,23 +21,47 @@ A player is marked away after about a minute without a check-in. If the host is 
 
 ## Hosting
 
-[GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages) serves the compiled frontend from the `docs` folder on the `main` branch. The intended address is [rohan-sekhri.github.io/spycatcher-party-game/](https://rohan-sekhri.github.io/spycatcher-party-game/). The HTML, script, stylesheet, images, fonts and QR generator are included in the build. Invites preserve the project path.
+[Play SpyCatcher](https://rohan-sekhri.github.io/spycatcher-party-game/) on GitHub Pages. GitHub serves the prebuilt files from `main/docs`. The HTML, scripts, stylesheets, illustrations, fonts and QR generator are in the build. The frontend sends game requests directly to the separate Cloudflare Worker at `https://spycatcher-api.rohan-sekhri.workers.dev/api/game`. The Worker keeps its rooms in the D1 database `spycatcher-rooms`. Both services run independently of the development machine.
 
-The live multiplayer service runs separately. The frontend calls the existing public HTTPS endpoint in `vite.config.ts`. Keep that service online for rooms, deals and votes. GitHub Pages publishes static files only. Joining a game from a different domain or browser creates a separate session.
+The deployment uses the free workers.dev subdomain and requires no paid services. Keep Workers on the Free plan. Cloudflare enforces daily limits across your account. If traffic exceeds the allowance, rooms may stop syncing until the daily reset. Check [Worker limits](https://developers.cloudflare.com/workers/platform/limits/) and [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/) for current details. Close unused rooms when finished.
 
-## Development
+The client checks for changes every 2.5 seconds during active setup, dealing and voting, every 4 seconds during discussion and every 12 seconds in quiet lobbies and results screens after three minutes. Hidden tabs suspend polling. Each player's session is stored in their browser on the Pages origin. New deployments that point to a fresh database require new rooms.
 
-Use Node.js 24 and npm. The checked-in build is ready to publish without installing anything.
+## Run locally
+
+Use Node.js 24 and npm. The local Worker uses an isolated D1 database under `.wrangler/`.
 
 ```sh
 npm ci
 npm test
+npm run db:local
+npm run worker:dev
+```
+
+In a second terminal, run these commands from the project directory.
+
+```sh
+npm run test:worker -- http://127.0.0.1:8787
+node tests/multiplayer.mjs http://127.0.0.1:8787
 npm run dev
 ```
 
-Local development and preview proxy room requests to the hosted server by default. To use your own service, set the `GAME_SERVER` environment variable to its HTTPS origin before starting Vite or compiling the client. The service must allow the Pages origin to make JSON requests. The optional Worker implementation in `server/worker.ts` needs a D1 binding named `DB` with the schema in `server/schema.sql`. The backend is deployed independently from Pages.
+The deal tests exercise 9,000 rounds. The local integration suite checks concurrency and replay. Vite forwards development requests to the local Worker by default. Set `GAME_SERVER` only to override the local development proxy. The production client and `npm run preview` always use the Worker configured in `vite.config.ts`.
 
-Run `npm run build` after frontend changes, then commit the updated source and `docs` together and push the changes to `main`. Run `npm run preview` to check the compiled site locally. The deal tests exercise 9,000 rounds. To run the separate API integration suite against a local Worker, use `node tests/multiplayer.mjs http://127.0.0.1:8787/` with that Worker running.
+## Update the Worker
+
+Deploy server changes using the Cloudflare account that owns the Worker and database. Sign in with `npx wrangler login --callback-host 127.0.0.1` if needed. Keep Cloudflare credentials out of Git. For a new account only, create the database once with `npx wrangler d1 create spycatcher-rooms --no-update-config` and register a free workers.dev subdomain when prompted.
+
+```sh
+npm run worker:deploy
+npm run test:worker -- https://spycatcher-api.rohan-sekhri.workers.dev
+```
+
+The deployment script looks up the database by name, writes an ignored configuration for the DB binding, checks the bundle, ensures the rooms table and index exist, and deploys the Worker. The live test creates a temporary room, checks cross-origin access from the Pages site, plays a three-person round and removes that room. If changing accounts, update the Worker origin in `vite.config.ts` and the test command. If moving Pages to another hostname, also update the allowed origin in `server/worker.ts` and `tests/cloudflare.mjs`.
+
+## Update GitHub Pages
+
+Run `npm run build` after frontend changes, then commit the source and regenerated `docs` files together. Push the commit to `main` for Pages to publish it. Publishing the frontend never deploys the Worker or changes the database.
 
 ## Credits
 

@@ -87,20 +87,38 @@ export default function Home() {
   useEffect(() => {
     if (!seat) return;
     let stopped = false, fetching = false, timer: ReturnType<typeof setTimeout>;
+    let failures = 0, idleSince = Date.now(), activity = "";
+    // A presence heartbeat updates the revision even if nothing changed on screen.
+    // Slow idle rooms down without letting a connected player get marked away.
+    const nextDelay = () => {
+      if (failures) return Math.min(30_000, 2000 * 2 ** Math.min(failures, 4));
+      const room = last.current;
+      if (!room) return 2500;
+      const signature = [room.phase, room.round, room.host, room.seen, room.voted,
+        ...room.players.map(p => p.id + p.away)].join("|");
+      if (signature !== activity) {
+        activity = signature;
+        idleSince = Date.now();
+      }
+      if (Date.now() - idleSince > 180_000 && (room.phase === "lobby" || room.phase === "result")) return 12_000;
+      return room.phase === "talk" ? 4000 : 2500;
+    };
     const poll = async () => {
       if (stopped || fetching || document.hidden) return;
       clearTimeout(timer);
       fetching = true;
       try {
         const state = await request({...seat,action:"state"});
+        failures = 0;
         if (!stopped && seat === activeSeat.current) receive(state);
       } catch(e) {
         if (stopped || seat !== activeSeat.current) return;
+        failures++;
         if (e instanceof ApiError && (e.status === 403 || e.status === 404)) out(e.message);
         else setOffline(true);
       } finally {
         fetching = false;
-        if (!stopped) timer = setTimeout(poll, last.current?.phase === "talk" ? 2500 : 1600);
+        if (!stopped && seat === activeSeat.current) timer = setTimeout(poll, nextDelay());
       }
     };
     void poll();

@@ -1,14 +1,15 @@
-import {defineConfig} from 'vite';
+import { defineConfig } from 'vite';
 
-const hostedApi = 'https://play-alibi-club.rohan10-sekhri.chatgpt.site';
-const api = process.env.GAME_SERVER || hostedApi;
-const proxy = { '/api/game': {target: api, changeOrigin: true} };
+const worker = 'https://spycatcher-api.rohan-sekhri.workers.dev';
+const proxy = (target: string) => ({
+  '/api/game': { target, changeOrigin: true }
+});
 
 export default defineConfig({
-  // Relative assets work at the nested GitHub Pages project URL.
+  // Resolve all assets under the GitHub Pages project path.
   base: './',
-  build: {outDir:'docs', emptyOutDir:true},
-  define: { __GAME_SERVER__: JSON.stringify(api) },
-  server: { proxy },
-  preview: { proxy }
+  build: { outDir: 'docs', emptyOutDir: true },
+  define: { __GAME_SERVER__: JSON.stringify(worker) },
+  server: { proxy: proxy(process.env.GAME_SERVER || 'http://127.0.0.1:8787') },
+  preview: { proxy: proxy(worker) }
 });
