@@ -1,0 +1,31 @@
+{
+  "name": "spycatcher-party-game",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "node tests/dealing.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/dm-sans": "6.0.0",
+    "@fontsource/barlow-condensed": "6.0.0",
+    "lucide-react": "1.31.0",
+    "qrcode.react": "4.2.0",
+    "react": "19.2.6",
+    "react-dom": "19.2.6"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "@types/node": "22.19.19",
+    "@cloudflare/workers-types": "4.20260515.1",
+    "typescript": "5.9.3",
+    "vite": "8.0.13"
+  }
+}

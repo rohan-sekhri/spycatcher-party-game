@@ -1,0 +1,31 @@
+export type Phase = "lobby" | "deal" | "talk" | "vote" | "guess" | "result";
+export type Card = { spy: true } | { spy: false; location: string };
+export type Result = {
+  spy: string;
+  location: string;
+  accused: string | null;
+  guess?: string;
+  winner: "spy" | "group";
+  counts: Record<string, number>;
+};
+export type View = {
+  code: string;
+  round: number;
+  revision: number;
+  host: string;
+  me: string;
+  phase: Phase;
+  players: Array<{id: string; name: string; away: boolean; seen: boolean; voted: boolean}>;
+  seen: number;
+  voted: number;
+  card?: Card;
+  myVote?: string;
+  elapsed?: number;
+  first?: string;
+  canClaim: boolean;
+  caught?: string;
+  locations?: string[];
+  result?: Result;
+};
+export type Action = "create" | "join" | "state" | "start" | "peek" | "seen" | "vote" | "cast" | "guess" | "reset" | "remove" | "leave" | "claim";
+export type Command = {action: Action; token: string; code?: string; round?: number; revision?: number; target?: string; name?: string};
