@@ -14,7 +14,8 @@
     "db:local": "wrangler d1 execute DB --local --file=server/schema.sql",
     "worker:dev": "wrangler dev --local --ip 127.0.0.1 --port 8787",
     "worker:deploy": "node scripts/deploy-worker.mjs",
-    "test:worker": "node tests/cloudflare.mjs"
+    "test:worker": "node tests/cloudflare.mjs",
+    "test:live": "node tests/live.mjs"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "6.0.0",

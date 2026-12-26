@@ -16,10 +16,10 @@ const [host, guest] = group
 const outsider = player('Fred')
 const removed = player('Gia')
 const departed = player('Hana')
-let code, round = 0, requests = 0
+let code, round = 0, ballot = 0, requests = 0
 
 async function post(p, action, extra = {}) {
-  const payload = { action, token: p.token, ...(action === 'create' ? {} : { code }),
+  const payload = { protocol: 2, action, ballot, token: p.token, ...(action === 'create' ? {} : { code }),
     ...(['create', 'join'].includes(action) ? { name: p.name } : { round }), ...extra }
   const label = action + ' by ' + p.name
   requests++
@@ -35,6 +35,10 @@ async function post(p, action, extra = {}) {
   try { data = JSON.parse(raw) }
   catch { assert.fail(label + ' returned non-JSON HTTP ' + res.status) }
   if (action !== 'peek') assert(data.card == null, label + ' disclosed a private card')
+  if (data.phase !== 'result') {
+    for (const key of ['spy','location','locations','deal','ballots','result','caught'])
+      assert(!(key in data), label + ' exposed ' + key)
+  }
   if (!res.ok) assert(typeof data.error === 'string' && data.error.length, label + ' needs an error message')
   if (res.ok && data.me && p.id) assert.equal(data.me, p.id, label + ' switched seats')
   return { ok: res.ok, status: res.status, data, label }
@@ -56,7 +60,9 @@ async function denied(...args) {
 const state = (p = host) => ok(p, 'state')
 const each = fn => Promise.all(group.map(fn))
 const ids = list => list.map(p => p.id).sort()
-const noSecret = (data, location) => {
+const noSecret = ({code: roomCode, ...data}, location) => {
+  // A random room code can happen to contain a short place name such as SPA.
+  assert.equal(roomCode, code)
   assert(!JSON.stringify(data).toLowerCase().includes(location.toLowerCase()), 'Location disclosed too early')
 }
 function verifyRoom(s, phase) {
@@ -91,13 +97,19 @@ await denied(departed, 'state')
 verifyRoom(await state(), 'lobby')
 await denied(host, 'start', { revision: initial.revision })
 await denied(guest, 'start', { revision: (await state()).revision })
+await denied(guest, 'duration', { target: '12' })
+for (const target of ['0', '31', '1.5']) await denied(host, 'duration', { target })
+await ok(host, 'duration', { target: '12' })
+assert.equal((await state(guest)).minutes, 12)
 console.log('PASS lobby, concurrent joins, unique names, authorization, removal and stale roster')
 
-async function play(catchSpy) {
+async function play(outcome) {
   const lobby = await state()
   verifyRoom(lobby, 'lobby')
+  assert(lobby.players.every(p => !p.out))
+  assert.equal(lobby.minutes, 12)
   const starts = await Promise.all([1, 2].map(() => post(host, 'start', { revision: lobby.revision })))
-  assert(starts.some(r => r.ok), 'Neither simultaneous start succeeded')
+  assert.equal(starts.filter(r => r.ok).length, 1, 'Expected exactly one start')
   round++
   for (const r of starts) {
     if (r.ok) verifyRoom(r.data, 'deal')
@@ -108,6 +120,7 @@ async function play(catchSpy) {
   await denied(outsider, 'peek')
   await denied(host, 'remove', { target: guest.id })
   await denied(guest, 'reset')
+  await denied(host, 'duration', { target: '7' })
   await denied(host, 'vote')
   await denied(guest, 'seen', { round: round - 1 })
   const polls = await each(p => state(p))
@@ -136,47 +149,96 @@ async function play(catchSpy) {
   await Promise.all(group.filter(p => p !== guest).map(p => ok(p, 'seen', {}, 5)))
   const talk = await state(spy)
   verifyRoom(talk, 'talk')
+  ballot = talk.ballot
+  assert.equal(ballot, 0)
+  assert(talk.remainingMs > 0 && talk.remainingMs <= 12 * 60_000)
   assert.equal(talk.seen, group.length)
   noSecret(talk, location)
-  await denied(guest, 'vote')
-  await ok(host, 'vote')
-  verifyRoom(await state(), 'vote')
-  await denied(guest, 'cast', { target: guest.id })
-  await denied(guest, 'cast', { target: removed.id })
-  await denied(outsider, 'cast', { target: guest.id })
-  const accused = catchSpy ? spy : regulars[0]
-  const rest = group.filter(p => p !== accused)
-  await ok(accused, 'cast', { target: rest[0].id })
-  const retry = await post(accused, 'cast', { target: rest[0].id })
-  assert(retry.ok || retry.status === 409 || retry.status === 400)
-  const vote = await state(spy)
-  assert.equal(vote.voted, 1)
-  noSecret(vote, location)
-  await Promise.all(rest.map(p => ok(p, 'cast', { target: accused.id }, 5)))
-  if (catchSpy) {
-    const guess = await state(spy)
-    verifyRoom(guess, 'guess')
-    assert(guess.locations.includes(location))
-    assert.deepEqual(guess.locations, [...guess.locations].sort())
-    noSecret({...guess, locations: undefined}, location)
-    await denied(regulars[0], 'guess', { target: location })
-    await ok(spy, 'guess', { target: location })
+  const [caller, innocent] = regulars.filter(p => p !== host)
+  assert.equal(talk.mySpy, true)
+  assert.equal((await state(caller)).mySpy, false)
+  await denied(spy, 'vote')
+  await denied(caller, 'guess', { target: location })
+  await denied(spy, 'guess', { target: '   ' })
+  await denied(spy, 'guess', { target: 'x'.repeat(81) })
+  if (outcome === 'caught') {
+    const openVote = async () => {
+      const start = await ok(caller, 'vote')
+      verifyRoom(start, 'vote')
+      assert.equal(start.calledBy, caller.id)
+      assert.equal(start.ballot, ++ballot)
+      assert.equal((await state()).remainingMs, start.remainingMs)
+      await denied(spy, 'guess', { target: location })
+      await denied(caller, 'cast', { target: spy.id, ballot: ballot - 1 })
+    }
+    await openVote()
+    await denied(guest, 'cast', { target: guest.id })
+    await denied(guest, 'cast', { target: removed.id })
+    await denied(outsider, 'cast', { target: guest.id })
+    // A 2–2–1 split starts a new ballot restricted to the two leaders.
+    const [other, last] = regulars.filter(p => p !== caller && p !== innocent)
+    const votes = [[caller, innocent], [innocent, caller], [other, caller], [last, spy], [spy, innocent]]
+    await Promise.all(votes.map(([p, target]) => ok(p, 'cast', { target: target.id }, 5)))
+    const tie = await state()
+    verifyRoom(tie, 'vote')
+    assert.deepEqual([...tie.runoff].sort(), ids([caller, innocent]))
+    assert.equal(tie.ballot, ++ballot)
+    assert.equal(tie.voted, 0)
+    assert(tie.players.every(p => !p.out))
+    await denied(other, 'cast', { target: spy.id })
+    await denied(other, 'cast', { target: caller.id, ballot: ballot - 1 })
+    await ok(innocent, 'cast', { target: caller.id })
+    const retry = await post(innocent, 'cast', { target: caller.id })
+    assert(retry.ok || retry.status === 409 || retry.status === 400)
+    assert.equal((await state(innocent)).myVote, caller.id)
+    const vote = await state(spy)
+    assert.equal(vote.voted, 1)
+    assert(!vote.myVote)
+    noSecret(vote, location)
+    const active = group.filter(p => p !== innocent)
+    await Promise.all(active.map(p => ok(p, 'cast', { target: innocent.id }, 5)))
+    const resumed = await state(innocent)
+    verifyRoom(resumed, 'talk')
+    assert.equal(resumed.lastVote.accused, innocent.id)
+    assert.deepEqual(ids(resumed.players.filter(p => p.out)), [innocent.id])
+    assert(resumed.remainingMs <= talk.remainingMs)
+    await denied(caller, 'vote', { ballot: 0 })
+    await denied(spy, 'guess', { target: location, ballot: 0 })
+    await denied(innocent, 'vote')
+    await denied(innocent, 'peek')
+    await denied(innocent, 'guess', { target: location })
+    await openVote()
+    await denied(innocent, 'cast', { target: spy.id })
+    await denied(spy, 'cast', { target: innocent.id })
+    await Promise.all(active.map(p => ok(p, 'cast', { target: p === spy ? caller.id : spy.id }, 5)))
+  } else {
+    const target = outcome === 'correct' ? '  ' + location.toUpperCase() + '  ' : 'Imaginary sky port'
+    await ok(spy, 'guess', { target })
   }
+  await denied(spy, 'guess', { target: location })
   const results = await each(p => state(p))
   for (const s of results) {
     verifyRoom(s, 'result')
     assert.equal(s.result.spy, spy.id)
     assert.equal(s.result.location, location)
-    assert.equal(s.result.winner, 'spy')
+    assert.equal(s.result.reason, outcome === 'caught' ? 'caught' : 'guess')
+    assert.equal(s.result.winner, outcome === 'correct' ? 'spy' : 'group')
+    if (outcome === 'caught') assert.equal(s.result.accused, spy.id)
+    else assert(s.result.guess)
   }
   await denied(guest, 'reset')
   const reset = await ok(host, 'reset')
   verifyRoom(reset, 'lobby')
+  assert(reset.players.every(p => !p.out))
+  ballot = reset.ballot
   await denied(guest, 'peek')
   await denied(guest, 'cast', { target: host.id })
   console.log('PASS round ' + round + ', exactly one spy, four identical locations, private cards, ' +
-    (catchSpy ? 'caught spy guessed correctly' : 'wrong player accused') + ', replay')
+    (outcome === 'caught' ? 'tie, elimination, spectator restrictions and capture' : outcome + ' spy guess') + ', replay')
 }
-await play(true)
-await play(false)
-console.log('PASS ' + requests + ' local requests across two rounds')
+await play('caught')
+await play('correct')
+await play('wrong')
+for (const p of [...group].reverse()) await ok(p, 'leave')
+await denied(host, 'state')
+console.log('PASS ' + requests + ' local requests across three rounds and cleanup')

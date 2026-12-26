@@ -1,4 +1,4 @@
-import type { Card, Command, Phase, Result, View } from "./types";
+import type { Card, Command, Phase, Result, Tally, View } from "./types";
 
 export const places = [
   "Airport", "Aquarium", "Art gallery", "Bakery", "Bank", "Barber shop", "Beach", "Bookshop",
@@ -40,9 +40,11 @@ type Deal = {
   spy: string; location: string; first: string;
   seen: string[]; ballots: Record<string,string>;
   started?: number; result?: Result;
+  ballot: number; out: string[]; deadline?: number; paused?: number;
+  calledBy?: string; runoff?: string[]; lastVote?: Tally;
 };
 export type Room = {
-  round: number; phase: Phase; players: Player[]; host: string; rosterVersion: number;
+  minutes?: number; round: number; phase: Phase; players: Player[]; host: string; rosterVersion: number;
   recent: string[]; deal?: Deal;
 };
 function player(cmd: Command, now: number): Player {
@@ -53,7 +55,7 @@ function player(cmd: Command, now: number): Player {
 }
 export function createRoom(cmd: Command, now: number): Room {
   const leader = player(cmd, now);
-  return {round: 0, phase: "lobby", players: [leader], host: leader.id, rosterVersion: 1, recent: []};
+  return {minutes: 8, round: 0, phase: "lobby", players: [leader], host: leader.id, rosterVersion: 1, recent: []};
 }
 function role(deal: Deal, id: string): Card {
   return deal.spy === id ? {spy: true} : {spy: false, location: deal.location};
@@ -67,6 +69,9 @@ export function validate(room: Room) {
       new Set(ids).size !== ids.length || !ids.includes(room.host) || !ids.includes(d.first) ||
       new Set(room.players.map(p => p.token)).size !== ids.length || !places.includes(d.location))
     throw new Error("Invalid round");
+  if (room.minutes && (d.out.includes(d.spy) || new Set(d.out).size !== d.out.length ||
+      d.out.some(id => !ids.includes(id)) || (room.phase === "talk" && !Number.isFinite(d.deadline)) ||
+      (room.phase === "vote" && (!d.paused || d.deadline !== undefined)))) throw new Error("Invalid round state");
   const cards = ids.map(id => role(d, id));
   if (cards.filter(c => c.spy).length !== 1 ||
       cards.filter(c => !c.spy && c.location === d.location).length !== ids.length - 1)
@@ -77,13 +82,51 @@ function tally(d: Deal) {
   for (const target of Object.values(d.ballots)) counts[target] = (counts[target] || 0) + 1;
   const high = Math.max(...Object.values(counts));
   const tied = Object.keys(counts).filter(id => counts[id] === high);
-  return {counts, accused: tied.length === 1 ? tied[0] : null};
+  return {counts, tied, accused: tied.length === 1 ? tied[0] : null};
 }
-function finish(room: Room, guess?: string) {
+// Exact words, ignoring case, accents, spacing and keyboard punctuation.
+function spelling(input: string) {
+  return input.normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]/gu,"");
+}
+function finish(room: Room, reason: Result["reason"], guess?: string) {
   const d = room.deal!;
-  d.result = {...tally(d), spy: d.spy, location: d.location, guess,
-    winner: guess && guess !== d.location ? "group" : "spy"};
+  const {counts, accused} = tally(d);
+  const win = reason === "time" || reason === "finalTwo" ||
+    (reason === "guess" && spelling(guess!) === spelling(d.location));
+  d.result = {counts, accused, spy: d.spy, location: d.location, guess, reason, winner: win ? "spy" : "group"};
   room.phase = "result";
+}
+
+// Apply a deadline before any user command, even if every device was asleep.
+export function advance(room: Room, now: number) {
+  if (room.phase !== "talk" || !room.minutes || now < room.deal!.deadline!) return false;
+  finish(room, "time");
+  return true;
+}
+
+function resolveBallot(room: Room, now: number) {
+  const d = room.deal!;
+  const {accused, counts, tied} = tally(d);
+  if (!accused) {
+    d.runoff = tied;
+    d.ballots = {};
+    d.ballot++;
+  } else if (accused === d.spy) {
+    finish(room, "caught");
+  } else {
+    d.out.push(accused);
+    if (room.players.length - d.out.length === 2) {
+      finish(room, "finalTwo");
+      return;
+    }
+    d.lastVote = {counts, accused};
+    d.ballots = {};
+    delete d.runoff;
+    delete d.calledBy;
+    d.deadline = now + d.paused!;
+    delete d.paused;
+    room.phase = "talk";
+  }
 }
 
 const away = (p: Player, now: number) => now - p.active > 60_000;
@@ -115,9 +158,18 @@ export function move(room: Room, revision: number, cmd: Command, now: number): b
   const host = p.id === room.host;
   const d = room.deal;
   const changed = "The game has moved on. Check the current round.";
-  if (["start", "remove", "reset", "vote"].includes(action)) requireGame(host, "Only the host can do that.", 403);
+  if (["start", "remove", "reset", "duration"].includes(action)) requireGame(host, "Only the host can do that.", 403);
+  if (d?.out?.includes(p.id) && action !== "reset" && action !== "claim")
+    throw new GameError("Spectators can watch until the next round.", 403);
+  if (room.minutes && d && ["vote","guess","cast"].includes(action))
+    requireGame(cmd.ballot === d.ballot, "Voting has moved on.");
   p.active = now;
   switch (action) {
+    case "duration":
+      requireGame(lobby, changed);
+      requireGame(typeof target === "string" && /^([1-9]|[12][0-9]|30)$/.test(target), "Choose 1 to 30 minutes.", 400);
+      room.minutes = Number(target);
+      break;
     case "claim":
       requireGame(!host && canClaim(room, now), "The host is back.");
       room.host = p.id;
@@ -140,7 +192,8 @@ export function move(room: Room, revision: number, cmd: Command, now: number): b
       requireGame(players.length >= 3 && players.length <= 20, "You need 3–20 players to start.");
       requireGame(!players.some(p => away(p, now)), "Wait for away players to reconnect or remove them.");
       const location = pick(places.filter(s => !room.recent.includes(s)));
-      room.deal = {spy: pick(players).id, location, first: pick(players).id, seen: [], ballots: {}};
+      if (cmd.protocol === 2) room.minutes ??= 8;
+      room.deal = {spy: pick(players).id, location, first: pick(players).id, seen: [], ballots: {}, ballot: 0, out: []};
       room.round++;
       room.phase = "deal";
       room.recent = [location, ...room.recent].slice(0, 12);
@@ -156,29 +209,43 @@ export function move(room: Room, revision: number, cmd: Command, now: number): b
       if (d.seen.length === players.length) {
         room.phase = "talk";
         d.started = now;
+        if (room.minutes) d.deadline = now + room.minutes * 60_000;
       }
       break;
     case "vote":
-      requireGame(room.phase === "talk", "Wait until everyone has opened their card.");
+      requireGame(d && room.phase === "talk", changed);
+      if (room.minutes) {
+        requireGame(p.id !== d.spy, "Type your location guess to reveal yourself.", 403);
+        requireGame(now < d.deadline!, changed);
+        d.paused = d.deadline! - now;
+        delete d.deadline;
+        d.calledBy = p.id;
+        d.ballot++;
+      } else requireGame(host, "Only the host can open the legacy vote.", 403);
       room.phase = "vote";
       break;
     case "cast": {
       requireGame(d && room.phase === "vote", changed);
       requireGame(!d.ballots[p.id], "Your vote is already in.");
-      requireGame(target && target !== p.id && players.some(x => x.id === target), "Choose another player.");
+      requireGame(target && target !== p.id && players.some(x => x.id === target) &&
+        !d.out?.includes(target) && (!d.runoff || d.runoff.includes(target)), "Choose an eligible player.");
       d.ballots[p.id] = target;
-      if (Object.keys(d.ballots).length === players.length) {
-        if (tally(d).accused === d.spy) room.phase = "guess";
-        else finish(room);
+      if (Object.keys(d.ballots).length === players.length - (d.out?.length ?? 0)) {
+        if (room.minutes) resolveBallot(room, now);
+        // Preserve games started by the previous Pages build until they reset.
+        else if (tally(d).accused === d.spy) room.phase = "guess";
+        else finish(room, "time");
       }
       break;
     }
-    case "guess":
-      requireGame(d && room.phase === "guess", changed);
+    case "guess": {
+      requireGame(d && (room.minutes ? room.phase === "talk" && now < d.deadline! : room.phase === "guess"), changed);
       requireGame(p.id === d.spy, "Only the spy can guess.", 403);
-      requireGame(target && places.includes(target), "Choose a location from the list.");
-      finish(room, target);
+      requireGame(typeof target === "string" && target.length <= 80 && spelling(target) &&
+        !/[\p{Cc}\p{Cf}]/u.test(target), "Type a location of up to 80 characters.", 400);
+      finish(room, "guess", target.trim());
       break;
+    }
     case "reset":
       requireGame(!lobby, changed);
       room.phase = "lobby";
@@ -195,17 +262,27 @@ export function view(room: Room, code: string, revision: number, cmd: Command, n
   const p = room.players.find(p => p.token === cmd.token)!;
   const d = room.deal;
   const data: View = {
-    code, revision, round: room.round, phase: room.phase, host: room.host, me: p.id,
-    players: room.players.map(x => ({ id: x.id, name: x.name, away: away(x, now),
+    code, revision, minutes: room.minutes ?? 8, ballot: d?.ballot ?? 0, round: room.round, phase: room.phase, host: room.host, me: p.id,
+    players: room.players.map(x => ({ id: x.id, name: x.name, away: away(x, now), out: !!d?.out?.includes(x.id),
       seen: !!d?.seen.includes(x.id), voted: !!d?.ballots[x.id] })),
     seen: d?.seen.length || 0, voted: d ? Object.keys(d.ballots).length : 0,
     canClaim: room.host !== p.id && canClaim(room, now),
   };
   if (d) {
-    if (cmd.action === "peek") data.card = role(d, p.id);
+    if (cmd.action === "peek" && !d.out?.includes(p.id) && ["deal","talk"].includes(room.phase)) data.card = role(d, p.id);
+    if (room.minutes && room.phase === "talk") {
+      data.mySpy = p.id === d.spy;
+      data.remainingMs = Math.max(0, d.deadline! - now);
+      data.lastVote = d.lastVote;
+    }
+    if (room.minutes && room.phase === "vote") {
+      data.remainingMs = d.paused;
+      data.calledBy = d.calledBy;
+      data.runoff = d.runoff;
+    }
     if (room.phase === "talk") {
       data.first = d.first;
-      data.elapsed = Math.max(0, now - d.started!);
+      if (!room.minutes) data.elapsed = Math.max(0, now - d.started!);
     }
     if (room.phase === "vote") data.myVote = d.ballots[p.id];
     if (room.phase === "guess") {

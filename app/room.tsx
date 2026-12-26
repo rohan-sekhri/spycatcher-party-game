@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, CheckCircle2, Clock3, Copy, Crown, Eye, EyeOff, Fingerprint, HatGlasses, LoaderCircle, LogOut, MapPin, QrCode, UserMinus, UsersRound, Vote } from "lucide-react";
 import type { Action, Card, View } from "../lib/types";
-import type { Dialog } from "./dialogs";
+import { Countdown, type Dialog } from "./dialogs";
 
 type Props = {v:View; busy:boolean; act:(action:Action,target?:string)=>Promise<View|undefined>; open:(dialog:Dialog)=>void};
 type Player = View["players"][number];
@@ -47,16 +47,16 @@ function Roster({v,busy,act,open}: Props) {
   </>;
 }
 
-function Clock({elapsed}: {elapsed:number}) {
-  const [t,setT] = useState(Math.floor(elapsed/1000));
-  useEffect(()=>{
-    const start = Date.now()-elapsed;
-    const update = ()=>setT(Math.floor((Date.now()-start)/1000));
-    update();
-    const timer = setInterval(update, 500);
-    return ()=>clearInterval(timer);
-  },[elapsed]);
-  return <div className="timer"><Clock3 size={18}/>{Math.floor(t/60)}:{String(t%60).padStart(2,"0")}</div>;
+function RoundTime({v,busy,act}:Props) {
+  const minutes = (m:number)=>m+(m===1?" minute":" minutes");
+  return <div className="duration">
+    <span id="round-time"><Clock3 size={19}/>Round time</span>
+    {v.me===v.host ?
+      <select aria-labelledby="round-time" disabled={busy} value={v.minutes}
+        onChange={e=>void act("duration",e.target.value)}>
+        {Array.from({length:30},(_,i)=><option key={i+1} value={i+1}>{minutes(i+1)}</option>)}
+      </select> : <b aria-live="polite">{minutes(v.minutes)}</b>}
+  </div>;
 }
 
 function Secret({v,busy,act}:Props) {
@@ -92,12 +92,13 @@ function Secret({v,busy,act}:Props) {
       if (!seen) await act("seen");
     }
   }
-  return <button className={"secret"+(card ? " shown" : "")} disabled={!card && busy} onClick={peek}>
+  return <button className={"secret"+(card ? " shown" : "")} disabled={!card && busy} onClick={peek}
+    onBlur={()=>setCard(null)}>
     {card ? <>
       {card.spy ? <HatGlasses size={38}/> : <MapPin size={36}/>}
       <span className="eyebrow">{card.spy ? "Your role" : "Your location"}</span>
       <strong>{card.spy ? "You’re the spy" : card.location}</strong>
-      <span className="reminder">{card.spy ? "Blend in and work out the location." : "Give clues without naming the place."}</span>
+      <span className="reminder">{card.spy ? "Outlast the clock or tap Call a vote to guess the location." : "Give clues without naming the place."}</span>
       <span className="hint"><EyeOff size={17}/>Tap to hide</span>
     </> : <>
       {loading ? <LoaderCircle className="spin" size={48}/> : <Fingerprint size={54} strokeWidth={1.5}/>}
@@ -107,45 +108,60 @@ function Secret({v,busy,act}:Props) {
   </button>;
 }
 
-function Ballot({v,busy,act}:Props) {
-  const [choice, setChoice] = useState("");
-  return <div className="center fade">
-    <h2>Who’s the spy?</h2>
-    {v.myVote ? <>
-      <CheckCircle2 className="feature"/>
-      <p>You voted for <b>{v.players.find(p=>p.id===v.myVote)?.name}</b>.</p>
-      <p className="muted">Waiting for {v.players.filter(p=>!p.voted).map(p=>p.name).join(", ")}.</p>
-    </> : <>
-      <p>Choose one suspect. A tie lets the spy escape.</p>
-      <div className="options">
-        {v.players.filter(p=>p.id!==v.me).map(p=>
-          <button key={p.id} className="option" aria-pressed={choice===p.id} onClick={()=>setChoice(p.id)}>{p.name}{choice===p.id && <Check size={18}/>}</button>)}
-      </div>
-      <button className="btn gold" disabled={busy || !choice} onClick={()=>void act("cast",choice)}><Vote size={21}/>Lock in vote</button>
-    </>}
-    <p className="status" aria-live="polite">{v.voted} of {v.players.length} votes in</p>
+function Tally({players,counts}:{players:Player[]; counts:Record<string,number>}) {
+  return <details className="vote-totals">
+    <summary>Vote totals</summary>
+    {players.map(p=><div className="tally" key={p.id}>{p.name}<b>{counts[p.id]||0}</b></div>)}
+  </details>;
+}
+
+function LastVote({v}:{v:View}) {
+  const vote = v.lastVote!;
+  const player = v.players.find(p=>p.id===vote.accused);
+  const remaining = v.players.filter(p=>!p.out).length;
+  return <div className="vote-summary">
+    <p role="status">{player ?
+      <><b>{player.name}</b> was innocent and is now a spectator.</> :
+      "Nobody was voted out."} {remaining} players remain.</p>
+    {player && <Tally players={v.players} counts={vote.counts}/>}
   </div>;
 }
 
-function LastGuess({v,busy,act}:Props) {
-  const [guess,setGuess] = useState("");
+function Ballot({v,busy,act}:Props) {
+  const [choice, setChoice] = useState("");
+  const active = v.players.filter(p=>!p.out);
+  const watching = v.players.some(p=>p.id===v.me && p.out);
+  const suspects = active.filter(p=>!v.runoff || v.runoff.includes(p.id));
+  const name = (id?:string)=>v.players.find(p=>p.id===id)?.name;
   return <div className="center fade">
-    <HatGlasses className="feature"/>
-    {v.me===v.caught ? <>
-      <h2>They caught you!</h2>
-      <p>Guess the location to steal the win. You have one try.</p>
-      <label className="select">Your guess
-        <select value={guess} onChange={e=>setGuess(e.target.value)}>
-          <option value="" disabled>Choose a location</option>
-          {v.locations?.map(x=><option key={x}>{x}</option>)}
-        </select>
-      </label>
-      <button className="btn gold" disabled={!guess||busy} onClick={()=>void act("guess", guess)}>Submit guess</button>
+    <div className="timed-title">
+      <h2>{v.runoff ? "Sudden death" : "Who’s the spy?"}</h2>
+      <Countdown pausedMs={v.remainingMs??0}/>
+    </div>
+    <div className="ballot-strip">
+      <span><b>{name(v.calledBy)}</b> called a vote</span>
+      <span>Clock paused</span>
+    </div>
+    {v.runoff && <p role="status">
+      <b>{new Intl.ListFormat("en-GB").format(suspects.map(p=>p.name))}</b> tied for the most votes. Everyone still playing must vote again, choosing only from those tied.
+    </p>}
+    {watching ? <>
+      <Eye className="feature"/>
+      <p>You’re spectating. Keep the location secret until the round ends.</p>
+    </> : v.myVote ? <>
+      <CheckCircle2 className="feature"/>
+      <p>You voted for <b>{name(v.myVote)}</b>.</p>
+      <p className="muted">Waiting for {active.filter(p=>!p.voted).map(p=>p.name).join(", ")}.</p>
     </> : <>
-      <h2>Spy caught!</h2>
-      <p><b>{v.players.find(p=>p.id===v.caught)?.name}</b> is the spy. They have one chance to guess the location.</p>
-      <p className="status">Waiting for their guess…</p>
+      {!v.runoff && <p className="muted">Choose one suspect. A tie means a sudden death vote.</p>}
+      <div className="options">
+        {suspects.filter(p=>p.id!==v.me).map(p=>
+          <button key={p.id} className="option" disabled={busy} aria-pressed={choice===p.id}
+            onClick={()=>setChoice(p.id)}>{p.name}{choice===p.id && <Check size={18}/>}</button>)}
+      </div>
+      <button className="btn gold" disabled={busy || !choice} onClick={()=>void act("cast",choice)}><Vote size={21}/>Lock in vote</button>
     </>}
+    <p className="status" aria-live="polite">{v.voted} of {active.length} votes in</p>
   </div>;
 }
 
@@ -155,18 +171,15 @@ function Results({v,busy,act}:Props) {
   return <div className="center fade">
     {r.winner==="spy" ? <HatGlasses className="feature"/> : <UsersRound className="feature"/>}
     <h2>{r.winner==="spy" ? "The spy wins!" : "The group wins!"}</h2>
-    <p>{!r.accused ? "The vote was tied. The spy got away." :
-      r.accused!==r.spy ? <>The group accused <b>{name(r.accused)}</b>, who was innocent.</> :
-      r.winner==="spy" ? "You caught the spy, but they guessed the location!" :
-      <>The spy guessed <b>{r.guess}</b> and missed.</>}</p>
+    <p>{r.reason==="time" ? "Time’s up! The spy escaped detection." :
+      r.reason==="finalTwo" ? <><b>{r.accused && name(r.accused)}</b> was innocent. The spy made it to the final two.</> :
+      r.reason==="caught" ? <>The group caught <b>{name(r.spy)}</b> before time ran out.</> :
+      <><b>{name(r.spy)}</b> revealed themselves as the spy and guessed <b>“{r.guess}”</b>. {r.winner==="spy" ? "Spot on!" : "Wrong location!"}</>}</p>
     <div className="reveal">
       <div><HatGlasses/>Spy <b>{name(r.spy)}</b></div>
       <div><MapPin/>Location <b>{r.location}</b></div>
     </div>
-    <details>
-      <summary>Vote totals</summary>
-      {v.players.map(p=><div className="tally" key={p.id}>{p.name}<b>{r.counts[p.id]||0}</b></div>)}
-    </details>
+    {(r.reason==="caught" || r.reason==="finalTwo") && <Tally players={v.players} counts={r.counts}/>}
     {v.host===v.me ? <button className="btn gold" disabled={busy} onClick={()=>void act("reset")}>Back to lobby</button> :
       <p className="status">Waiting for {name(v.host)} to reopen the lobby.</p>}
   </div>;
@@ -181,31 +194,52 @@ export function Game(props:Props) {
   const blocked = v.players.some(p=>p.away);
   const need = 3-count;
   const lobby = v.phase==="lobby";
+  // Keep the same deadline when a dialogue opens or an action is pending.
+  const deadline = useMemo(()=>Date.now()+(v.remainingMs??0),[v]);
+  function callVote() {
+    if (v.mySpy) {
+      open({kind:"guess",deadline,confirm:guess=>void act("guess",guess)});
+    } else {
+      open({kind:"confirm",title:"Call a vote?",deadline,
+        details:"All cards will close. The clock pauses until everyone still playing has voted in private.",
+        label:"Start vote",confirm:()=>void act("vote")});
+    }
+  }
   return <>
     {!lobby && <div className="round-header"><span>Round {v.round}</span><b>{me.name}</b></div>}
     {lobby ? <div className="fade">
       <Invite {...props}/>
       <Roster {...props}/>
+      <RoundTime {...props}/>
       <div className="lobby-actions">
         <p className="status" aria-live="polite">{need>0 ? "Waiting for "+need+" more player"+(need===1?"":"s")+"…" :
           blocked ? "Away players need to reconnect or be removed." : host ? "Everyone here? Check the names before you start." : "Waiting for "+hostName+" to start the round."}</p>
         {host && <button className="btn gold" disabled={busy||need>0||blocked} onClick={()=>void act("start")}>Start round</button>}
       </div>
     </div> : v.phase==="deal" || v.phase==="talk" ? <div className="center">
-      <h2>{v.phase==="deal" ? "Your secret card" : "Question time"}</h2>
-      {v.phase==="talk" && <><Clock elapsed={v.elapsed || 0}/>
-        <p><b>{v.players.find(p=>p.id===v.first)?.name}</b> asks first. Answer out loud, then ask another player a question.</p></>}
-      <Secret {...props}/>
+      {v.phase==="deal" ? <>
+        <h2>Your secret card</h2>
+        <p className="muted">Your {v.minutes}-minute round starts when everyone has opened their card.</p>
+      </> : <>
+        <div className="timed-title">
+          <h2>{me.out ? "Spectating" : "Question time"}</h2>
+          <Countdown deadline={deadline}/>
+        </div>
+        {v.lastVote ? <LastVote v={v}/> :
+          <p><b>{v.players.find(p=>p.id===v.first)?.name}</b> asks first. Answer out loud, then ask another player a question.</p>}
+      </>}
+      {me.out ? <>
+        <Eye className="feature"/>
+        <p>You’re out for this round. Watch quietly and keep the location secret. You’ll play again next round.</p>
+      </> : <Secret {...props}/>}
       {v.phase==="deal" ? <>
         <p className="status" aria-live="polite">{v.seen} of {count} cards opened</p>
         <progress value={v.seen} max={count} aria-label="Cards opened"/>
         {me.seen && <p className="muted">Waiting for {v.players.filter(p=>!p.seen).map(p=>p.name).join(", ")}.</p>}
-      </> : <>
-        {host ? <button className="btn gold" disabled={busy} onClick={()=>open({kind:"confirm", title:"Ready to vote?",
-          details:"Everyone’s card will close. Each player gets one private vote.",label:"Start vote",confirm:()=>void act("vote")})}><Vote size={21}/>Start vote</button> :
-        <p className="status">{hostName} will open voting.</p>}
-      </>}
-    </div> : v.phase==="vote" ? <Ballot {...props}/> : v.phase==="guess" ? <LastGuess {...props}/> : <Results {...props}/>}
+      </> : !me.out &&
+        <button className="btn gold" disabled={busy} onClick={callVote}><Vote size={21}/>Call a vote</button>}
+    </div> : v.phase==="vote" ?
+      <Ballot key={v.ballot} {...props}/> : <Results {...props}/>}
     <div className="room-foot">
       {lobby ? <button className="quiet" disabled={busy} onClick={()=>open({kind:"confirm", title:"Leave room?",
         details:host && count>1 ? "Another player will take over as host." : count===1 ? "You’re the last player. This will close the room." : "You can rejoin while the lobby is open.",

@@ -5,6 +5,10 @@
   "compatibility_date": "2026-05-15",
   "workers_dev": true,
   "preview_urls": false,
+  "durable_objects": {
+    "bindings": [{ "name": "LIVE", "class_name": "RoomHub" }]
+  },
+  "migrations": [{ "tag": "room-hub-v1", "new_sqlite_classes": ["RoomHub"] }],
   "d1_databases": [
     { "binding": "DB", "database_name": "spycatcher-rooms" }
   ]

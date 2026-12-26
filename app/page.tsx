@@ -1,4 +1,5 @@
 import { endpoint } from "./api";
+import { followRoom } from "./live";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CircleHelp, Clock3, DoorOpen, Eye, LoaderCircle, Plus, UsersRound, X } from "lucide-react";
@@ -29,7 +30,7 @@ class ApiError extends Error {
 async function request(cmd: Command): Promise<View> {
   const res = await fetch(endpoint, {
     method:"POST", credentials:"omit", cache:"no-store",
-    headers:{"Content-Type":"application/json"}, body: JSON.stringify(cmd),
+    headers:{"Content-Type":"application/json"}, body: JSON.stringify({...cmd,protocol:2}),
     signal: AbortSignal.timeout(12000),
   });
   const data = await res.json() as View & {error:string};
@@ -52,10 +53,11 @@ export default function Home() {
   const pending = useRef<Seat|null>(null);
   const activeSeat = useRef<Seat|null>(null);
   const last = useRef<View|null>(null);
+  const live = useRef<ReturnType<typeof followRoom>|null>(null);
 
   const receive = useCallback((next: View) => {
     if (last.current && next.revision < last.current.revision) return false;
-    if (last.current?.phase !== next.phase || last.current?.round !== next.round) {
+    if (last.current?.phase !== next.phase || last.current?.round !== next.round || last.current?.ballot !== next.ballot) {
       setDialog(prev => prev?.kind === "help" ? prev : null);
       setError("");
       window.scrollTo(0,0);
@@ -86,7 +88,10 @@ export default function Home() {
 
   useEffect(() => {
     if (!seat) return;
-    let stopped = false, fetching = false, timer: ReturnType<typeof setTimeout>;
+    let stopped = false;
+    const url = new URL(endpoint, location.href);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.searchParams.set("room", seat.code);
     let failures = 0, idleSince = Date.now(), activity = "";
     // A presence heartbeat updates the revision even if nothing changed on screen.
     // Slow idle rooms down without letting a connected player get marked away.
@@ -103,33 +108,41 @@ export default function Home() {
       if (Date.now() - idleSince > 180_000 && (room.phase === "lobby" || room.phase === "result")) return 12_000;
       return room.phase === "talk" ? 4000 : 2500;
     };
-    const poll = async () => {
-      if (stopped || fetching || document.hidden) return;
-      clearTimeout(timer);
-      fetching = true;
+    const current = () => !stopped && seat === activeSeat.current;
+    const stream = followRoom(url,seat.token,state => {
+      if (current()) receive(state);
+    }, async () => {
+      // Keep playing on networks that block WebSockets.
       try {
         const state = await request({...seat,action:"state"});
         failures = 0;
-        if (!stopped && seat === activeSeat.current) receive(state);
+        if (current()) receive(state);
       } catch(e) {
-        if (stopped || seat !== activeSeat.current) return;
+        if (!current()) return;
         failures++;
-        if (e instanceof ApiError && (e.status === 403 || e.status === 404)) out(e.message);
-        else setOffline(true);
-      } finally {
-        fetching = false;
-        if (!stopped && seat === activeSeat.current) timer = setTimeout(poll, nextDelay());
+        if (e instanceof ApiError && [403,404,426].includes(e.status)) {
+          out(e.message);
+          return;
+        }
+        setOffline(true);
       }
-    };
-    void poll();
-    document.addEventListener("visibilitychange", poll);
-    window.addEventListener("online",poll);
+      return nextDelay();
+    });
+    live.current = stream;
     return () => {
-      stopped = true; clearTimeout(timer);
-      document.removeEventListener("visibilitychange",poll);
-      window.removeEventListener("online",poll);
+      stopped = true;
+      stream.close();
+      live.current = null;
     };
   }, [seat, receive, out]);
+
+  useEffect(() => {
+    if (view?.phase !== "talk" || view.remainingMs == null) return;
+    // The first device to reach zero asks the server to settle the round.
+    // Other clients usually receive the result before their own nudge.
+    const timer = setTimeout(()=>live.current?.refresh(), view.remainingMs + Math.random()*350);
+    return () => clearTimeout(timer);
+  },[view]);
 
   async function enter(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -155,14 +168,18 @@ export default function Home() {
     if (locked.current || !view || !seat || seat !== activeSeat.current) return;
     locked.current = true; setBusy(true); setError("");
     try {
-      const data = await request({...seat,action,target,round:view.round,revision:view.revision});
+      const data = await request({...seat,action,target,round:view.round,revision:view.revision,ballot:view.ballot});
       if (seat !== activeSeat.current) return;
       if (action === "leave") {out();return}
       if (receive(data)) return data;
       if (action==="peek" && last.current?.round === data.round &&
           (last.current.phase === "deal" || last.current.phase === "talk")) return data;
-    } catch(e) {setError(failure(e))}
-    finally {locked.current = false; setBusy(false)}
+    } catch(e) {
+      if (seat === activeSeat.current && last.current?.phase === view.phase && last.current?.ballot === view.ballot) {
+        setError(failure(e));
+        live.current?.refresh();
+      }
+    } finally {locked.current = false; setBusy(false)}
   }
   function choose(screen:Entry) {
     setEntry(screen); setError(""); setCode(""); roomAddress();
@@ -189,7 +206,7 @@ export default function Home() {
           <button className="btn gold" onClick={()=>choose("create")}><Plus size={25} strokeWidth={2.8}/>Create room</button>
           <button className="btn line" onClick={()=>choose("join")}><DoorOpen size={23} strokeWidth={2.2}/>Join room</button>
         </div>
-        <div className="stats"><span><UsersRound/>3–20 players</span><i/><span><Clock3/>5–10 min</span></div>
+        <div className="stats"><span><UsersRound/>3–20 players</span><i/><span><Clock3/>1–30 min</span></div>
         {errorMessage}
       </div> : !seat ? <form className="panel fade entry-panel" onSubmit={enter}>
         <button className="icon close" type="button" aria-label="Back to home" onClick={()=>choose("home")}><X/></button>

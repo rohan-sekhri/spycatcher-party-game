@@ -12,34 +12,58 @@ if (!/^(?:https:\/\/(?:[a-z0-9-]+\.)+workers\.dev|http:\/\/(?:localhost|127\.0\.
 }
 const url = new URL('/api/game', arg)
 const origin = 'https://rohan-sekhri.github.io'
-const seats = ['Red', 'Green', 'Blue'].map(name => ({ name, token: randomUUID() }))
+const seats = ['Red', 'Green', 'Blue', 'Gold'].map(name => ({ name, token: randomUUID() }))
 const options = () => ({ signal: AbortSignal.timeout(15000), redirect: 'error' })
 const allowed = res => res.headers.get('access-control-allow-origin') === origin
-let code, round = 0, revision = 0, phase, joined = 0
+let code, round = 0, revision = 0, ballot = 0, phase, joined = 0
 
 async function send(i, action, target, cleanup = false) {
   const res = await fetch(url, {
     ...options(), method: 'POST', headers: { origin, 'content-type': 'application/json' },
-    body: JSON.stringify({ ...seats[i], action, code, round, revision, target })
+    body: JSON.stringify({ protocol: 2, ...seats[i], action, code, round, revision, ballot, target })
   })
   check(res.ok, action + ' returned HTTP ' + res.status)
   const raw = await res.text()
-  const state = JSON.parse(raw)
+  let state
+  try { state = JSON.parse(raw) }
+  catch { throw new Error(action + ' did not return JSON') }
   if (action === 'create') code = state.code
   if (action === 'create' || action === 'join') joined = i + 1
   if (action === 'leave') {
     check(state.left === true, 'Leave failed')
     return
   }
-  ;({ round, revision, phase } = state)
+  ;({ round, revision, phase, ballot } = state)
   if (cleanup) return state
   check(allowed(res), action + ' lacks Pages CORS headers')
   check(/no-store/i.test(res.headers.get('cache-control')), 'Cacheable game response')
   check(!seats.some(s => raw.includes(s.token)), 'Exposed player token')
   check(state.code === code && state.players.length === joined, 'Unexpected roster')
   check(action === 'peek' || !state.card, 'Unexpected private card')
-  if (phase !== 'result') check(!state.result && !state.deal && !state.location && !state.spy, 'Premature reveal')
+  if (phase !== 'result') check(!state.result && !state.deal && !state.location && !state.locations && !state.spy && !state.ballots, 'Premature reveal')
   return state
+}
+
+async function deal(ids) {
+  check((await send(0, 'start')).phase === 'deal', 'Deal failed')
+  const peeks = []
+  for (const i of seats.keys()) peeks.push(await send(i, 'peek'))
+  const spies = peeks.filter(p => p.card?.spy === true)
+  const places = peeks.filter(p => p.card?.spy === false).map(p => p.card.location)
+  const place = places[0]
+  check(spies.length === 1 && places.length === seats.length - 1 && typeof place === 'string' &&
+    place.trim() && places.every(x => x === place), 'Invalid deal')
+  check(!('location' in spies[0].card) && !JSON.stringify(spies[0]).includes(place), 'Spy saw location')
+  const spy = ids.indexOf(spies[0].me)
+  for (const i of seats.keys()) {
+    const poll = await send(i, 'state')
+    check(poll.me === ids[i] && !JSON.stringify(poll).includes(place), 'Poll privacy failed')
+    await send(i, 'seen')
+  }
+  const talk = await send(spy, 'state')
+  check(phase === 'talk' && talk.mySpy === true && talk.remainingMs > 0 && talk.remainingMs <= 5 * 60_000, 'Timed discussion failed')
+  check(!JSON.stringify(talk).includes(place) && talk.players.every(p => !p.out), 'Discussion leaked the location or kept spectators')
+  return { spy, place }
 }
 
 async function test() {
@@ -53,29 +77,28 @@ async function test() {
     /\bcontent-type\b/i.test(response.headers.get('access-control-allow-headers')), 'Pages preflight failed')
   const ids = []
   for (const i of seats.keys()) ids.push((await send(i, i ? 'join' : 'create')).me)
-  check(new Set(ids).size === 3, 'Missing distinct seats')
-  check((await send(0, 'start')).phase === 'deal', 'Deal failed')
-  const peeks = []
-  for (const i of seats.keys()) peeks.push(await send(i, 'peek'))
-  const spies = peeks.filter(p => p.card?.spy === true)
-  const places = peeks.filter(p => p.card?.spy === false).map(p => p.card.location)
-  const place = places[0]
-  check(spies.length === 1 && places.length === 2 && typeof place === 'string' &&
-    place.trim() && places[1] === place, 'Invalid deal')
-  check(!('location' in spies[0].card) && !JSON.stringify(spies[0]).includes(place), 'Spy saw location')
-  const spy = ids.indexOf(spies[0].me)
-  for (const i of seats.keys()) {
-    const poll = await send(i, 'state')
-    check(poll.me === ids[i] && !JSON.stringify(poll).includes(place), 'Poll privacy failed')
-    await send(i, 'seen')
+  check(new Set(ids).size === seats.length, 'Missing distinct seats')
+  check((await send(0, 'duration', '5')).minutes === 5, 'Host time setting failed')
+  const { spy, place } = await deal(ids)
+  const [caller, out] = [...seats.keys()].filter(i => i !== 0 && i !== spy)
+  const vote = await send(caller, 'vote')
+  check(vote.phase === 'vote' && vote.calledBy === ids[caller], 'Guest could not open voting')
+  for (const i of seats.keys()) await send(i, 'cast', ids[i === out ? caller : out])
+  const spectator = await send(out, 'state')
+  check(spectator.phase === 'talk' && spectator.lastVote?.accused === ids[out] &&
+    spectator.players.find(p => p.id === ids[out])?.out, 'Elimination failed')
+  await send(caller, 'vote')
+  for (const i of seats.keys()) if (i !== out) await send(i, 'cast', ids[i === spy ? caller : spy])
+  const caught = (await send(out, 'state')).result
+  check(caught?.reason === 'caught' && caught.spy === ids[spy] && caught.location === place && caught.winner === 'group', 'Spy capture failed')
+  for (const correct of [true, false]) {
+    await send(0, 'reset')
+    const next = await deal(ids)
+    await send(next.spy, 'guess', correct ? next.place.toLowerCase() : 'Imaginary sky port')
+    const { result } = await send((next.spy + 1) % seats.length, 'state')
+    check(result?.reason === 'guess' && result.spy === ids[next.spy] && result.location === next.place &&
+      result.guess && result.winner === (correct ? 'spy' : 'group'), 'Incorrect result for typed guess')
   }
-  check(phase === 'talk', 'Missing discussion')
-  await send(0, 'vote')
-  for (const i of seats.keys()) await send(i, 'cast', ids[i === spy ? (i + 1) % 3 : spy])
-  const guess = await send(spy, 'state')
-  check(guess.phase === 'guess' && guess.caught === ids[spy] && guess.locations.includes(place), 'Vote failed')
-  const { result } = await send(spy, 'guess', place)
-  check(result?.spy === ids[spy] && result.location === place && result.winner === 'spy', 'Incorrect result')
 }
 
 try {
@@ -94,4 +117,4 @@ try {
     for (let i = joined - 1; i >= 0; i--) await attempt(i, 'leave')
   }
 }
-if (!process.exitCode) console.log('PASS Pages CORS, private three-player deal, votes, correct guess and cleanup.')
+if (!process.exitCode) console.log('PASS Pages CORS, timed four-player deals, guest voting, elimination, capture, both spy guesses and cleanup.')

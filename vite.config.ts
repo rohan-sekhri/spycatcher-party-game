@@ -2,7 +2,7 @@ import { defineConfig } from 'vite';
 
 const worker = 'https://spycatcher-api.rohan-sekhri.workers.dev';
 const proxy = (target: string) => ({
-  '/api/game': { target, changeOrigin: true }
+  '/api/game': { target, changeOrigin: true, ws: true }
 });
 
 export default defineConfig({
