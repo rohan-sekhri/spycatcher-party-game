@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, CheckCircle2, Clock3, Copy, Crown, Eye, EyeOff, Fingerprint, HatGlasses, LoaderCircle, LogOut, MapPin, QrCode, UserMinus, UsersRound, Vote } from "lucide-react";
-import type { Action, Card, View } from "../lib/types";
+import { Check, CheckCircle2, Clock3, Copy, Crown, Eye, EyeOff, Fingerprint, HatGlasses, LoaderCircle, LogOut, MapPin, QrCode, UserMinus, UsersRound, Vote, X } from "lucide-react";
+import type { Action, Card, Decision, View } from "../lib/types";
 import { Countdown, type Dialog } from "./dialogs";
 
 type Props = {v:View; busy:boolean; act:(action:Action,target?:string)=>Promise<View|undefined>; open:(dialog:Dialog)=>void};
@@ -165,6 +165,37 @@ function Ballot({v,busy,act}:Props) {
   </div>;
 }
 
+function GuessReview({v,busy,act}:Props) {
+  const review = v.review!;
+  const [choice,setChoice] = useState<Decision>();
+  const spy = v.players.find(p=>p.id===review.spy)!;
+  const spectator = v.players.some(p=>p.id===v.me && p.out);
+  return <div className="center fade">
+    <div className="timed-title">
+      <h2>Does it count?</h2>
+      <Countdown pausedMs={v.remainingMs??0}/>
+    </div>
+    <p>{review.canJudge ? <><b>{spy.name}</b> is the spy.</> : "You’ve revealed your guess."} The clock is paused.</p>
+    <dl className="guess-comparison">
+      <div><dt><HatGlasses size={18}/>Spy’s guess</dt><dd><bdi>{review.guess}</bdi></dd></div>
+      <div><dt><MapPin size={18}/>Actual location</dt><dd>{review.location}</dd></div>
+    </dl>
+    {!review.canJudge ?
+      <p>Everyone else votes on your guess, including spectators. You need a majority to win.</p> :
+      review.myDecision ? <p role="status" className="decision-saved">
+        <CheckCircle2 size={20}/>You {review.myDecision==="accept" ? "accepted" : "rejected"} the guess.
+      </p> : <>
+        <p>{spectator && <b>Spectators vote too. </b>}Do both names mean the same place? Synonyms count if the majority agrees. A tie goes to the group.</p>
+        <div className="pair decision" role="group" aria-label="Does the guess count?">
+          <button className="option" disabled={busy} aria-pressed={choice==="accept"} onClick={()=>setChoice("accept")}><Check size={19}/>Accept</button>
+          <button className="option" disabled={busy} aria-pressed={choice==="reject"} onClick={()=>setChoice("reject")}><X size={19}/>Reject</button>
+        </div>
+        <button className="btn gold" disabled={!choice||busy} onClick={()=>void act("judge",choice)}><Vote size={21}/>Lock in vote</button>
+      </>}
+    <p className="status" aria-live="polite">{review.submitted} of {review.eligible} votes in</p>
+  </div>;
+}
+
 function Results({v,busy,act}:Props) {
   const r = v.result!;
   const name = (id:string)=>v.players.find(x=>x.id===id)?.name;
@@ -174,7 +205,12 @@ function Results({v,busy,act}:Props) {
     <p>{r.reason==="time" ? "Time’s up! The spy escaped detection." :
       r.reason==="finalTwo" ? <><b>{r.accused && name(r.accused)}</b> was innocent. The spy made it to the final two.</> :
       r.reason==="caught" ? <>The group caught <b>{name(r.spy)}</b> before time ran out.</> :
-      <><b>{name(r.spy)}</b> revealed themselves as the spy and guessed <b>“{r.guess}”</b>. {r.winner==="spy" ? "Spot on!" : "Wrong location!"}</>}</p>
+      <><b>{name(r.spy)}</b> guessed <b>“<bdi>{r.guess}</bdi>”</b>. {r.winner==="spy" ? "The group accepted the guess." :
+        r.review && r.review.accepted===r.review.rejected ? "The vote was tied, so the guess didn’t pass." : "The group rejected the guess."}</>}</p>
+    {r.review && <div className="decision-results">
+      <span><Check size={17}/>{r.review.accepted} accepted</span>
+      <span><X size={17}/>{r.review.rejected} rejected</span>
+    </div>}
     <div className="reveal">
       <div><HatGlasses/>Spy <b>{name(r.spy)}</b></div>
       <div><MapPin/>Location <b>{r.location}</b></div>
@@ -230,7 +266,7 @@ export function Game(props:Props) {
       </>}
       {me.out ? <>
         <Eye className="feature"/>
-        <p>You’re out for this round. Watch quietly and keep the location secret. You’ll play again next round.</p>
+        <p>Keep the location secret. You can still vote on the spy’s guess. You’ll play again next round.</p>
       </> : <Secret {...props}/>}
       {v.phase==="deal" ? <>
         <p className="status" aria-live="polite">{v.seen} of {count} cards opened</p>
@@ -239,14 +275,14 @@ export function Game(props:Props) {
       </> : !me.out &&
         <button className="btn gold" disabled={busy} onClick={callVote}><Vote size={21}/>Call a vote</button>}
     </div> : v.phase==="vote" ?
-      <Ballot key={v.ballot} {...props}/> : <Results {...props}/>}
+      <Ballot key={v.ballot} {...props}/> : v.phase==="review" ? <GuessReview {...props}/> : <Results {...props}/>}
     <div className="room-foot">
       {lobby ? <button className="quiet" disabled={busy} onClick={()=>open({kind:"confirm", title:"Leave room?",
         details:host && count>1 ? "Another player will take over as host." : count===1 ? "You’re the last player. This will close the room." : "You can rejoin while the lobby is open.",
         label:"Leave",confirm:()=>void act("leave")})}><LogOut size={16}/>Leave room</button> :
         <small>Room {v.code}</small>}
       {host && !lobby && v.phase!=="result" && <button className="quiet" disabled={busy} onClick={()=>open({kind:"confirm",title:"End this round?",
-        details:"Discard this round and return everyone to the lobby. No roles will be revealed.",
+        details:v.phase==="review" ? "Discard the guess and all votes, then return everyone to the lobby." : "Discard this round and return everyone to the lobby. No roles will be revealed.",
         label:"End round",confirm:()=>void act("reset")})}>End round</button>}
       {v.canClaim && <button className="quiet" disabled={busy} onClick={()=>void act("claim")}>Take over as host</button>}
     </div>

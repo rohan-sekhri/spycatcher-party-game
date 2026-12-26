@@ -6,7 +6,7 @@ import { CircleHelp, Clock3, DoorOpen, Eye, LoaderCircle, Plus, UsersRound, X } 
 import { Spark, Wordmark } from "./identity";
 import { Overlay, type Dialog } from "./dialogs";
 import { Game } from "./room";
-import type { View, Command, Action } from "../lib/types";
+import { protocol, type View, type Command, type Action } from "../lib/types";
 
 type Seat = {code:string; token:string};
 type Entry = "join"|"create"|"home";
@@ -30,7 +30,7 @@ class ApiError extends Error {
 async function request(cmd: Command): Promise<View> {
   const res = await fetch(endpoint, {
     method:"POST", credentials:"omit", cache:"no-store",
-    headers:{"Content-Type":"application/json"}, body: JSON.stringify({...cmd,protocol:2}),
+    headers:{"Content-Type":"application/json"}, body: JSON.stringify({...cmd,protocol}),
     signal: AbortSignal.timeout(12000),
   });
   const data = await res.json() as View & {error:string};
@@ -92,6 +92,7 @@ export default function Home() {
     const url = new URL(endpoint, location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.searchParams.set("room", seat.code);
+    url.searchParams.set("v", String(protocol));
     let failures = 0, idleSince = Date.now(), activity = "";
     // A presence heartbeat updates the revision even if nothing changed on screen.
     // Slow idle rooms down without letting a connected player get marked away.

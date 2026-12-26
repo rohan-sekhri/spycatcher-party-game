@@ -8,9 +8,9 @@ An original multiplayer party game for 3–20 players. The conversation happens 
 2. The host chooses 1–30 minutes in the lobby (8 by default), checks the roster and starts the round.
 3. Tap to reveal your private card. One random player is the spy and everyone else sees the same location. The card hides on another tap, after 12 seconds or when you switch apps.
 4. Once everyone opens their card, the countdown starts. Ask questions out loud and avoid naming the location. The spy wins when the clock reaches zero.
-5. Any active player can tap **Call a vote** during discussion. The spy gets a private text box and one chance to guess the full location. **Reveal guess** shows the spy and their guess to the whole room. A correct guess wins immediately. A miss gives the group the win. Capitalisation, spacing, accents and punctuation are ignored.
+5. Any active player can tap **Call a vote** during discussion. The spy gets one chance to type a location. **Reveal guess** pauses the clock and shows everyone the spy, their guess and the actual location. Every non-spy, including spectators, privately votes **Accept** or **Reject**. Synonyms can count. Once everyone has voted, the game shows the totals. The spy needs more than half the votes to win. A tie goes to the group.
 6. When a player with a location card calls a vote, the clock pauses. Everyone still in the round, including the spy, votes once for someone else. The player with the most votes is out. A tie triggers sudden death. All active players vote again, choosing only among the tied players, until the tie breaks.
-7. Catching the spy wins the game for the group. An innocent player who is voted out watches silently for the rest of the round. With two players left, the spy wins immediately. Otherwise the countdown resumes with exactly the time remaining before the vote.
+7. Catching the spy wins the game for the group. An innocent player who is voted out becomes a spectator. They can still judge the spy’s guess. With two players left, the spy wins immediately. Otherwise the countdown resumes with exactly the time remaining before the vote.
 8. The host can return everyone to the lobby for another round. Spectators rejoin automatically. The last 12 locations stay out of the draw.
 
 ## Room behavior
@@ -19,7 +19,7 @@ The room code grants admission while the lobby is open. Display names are unique
 
 The server checks the current roster before starting, chooses one player and one location, validates the resulting deal, and locks the roster. It derives each private card from the saved round on demand. Versioned writes keep simultaneous actions from overwriting each other. Polling responses never include private cards. The host has the same access to cards as any other player.
 
-The server checks the discussion deadline before applying a move, even after a reconnect. A vote waits for every active player. A disconnected voter can rejoin from the same browser. The host can abandon a stalled round with **End round**.
+The server checks the discussion deadline before applying a move, even after a reconnect. A suspect vote waits for every active player. A location decision waits for every non-spy, including spectators. A disconnected voter can rejoin from the same browser. The host can abandon a stalled round with **End round**.
 
 A player is marked away after about a minute without a check-in. If the host is offline for 90 seconds, another player can take over. Use End round to recover from a lost seat during play. Rooms expire after 12 hours of inactivity. Expired records are removed in batches as new rooms are created.
 
@@ -69,7 +69,7 @@ The deployment script looks up the database by name, writes an ignored configura
 
 ## Update GitHub Pages
 
-Deploy the Worker before pushing Pages. Previous builds can keep playing in existing untimed rooms. After the update, refresh all devices and start a fresh room for the new rules.
+Deploy the Worker before pushing Pages. Older builds can keep playing in their existing rooms with the previous rules. After the update, refresh all devices and start a fresh room for the new rules.
 
 Run `npm run build` after frontend changes, then commit the source and regenerated `docs` files together. Push the commit to `main` for Pages to publish it. Publishing the frontend never deploys the Worker or changes the database.
 

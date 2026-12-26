@@ -20,7 +20,7 @@ let code, round = 0, revision = 0, ballot = 0, phase, joined = 0
 async function send(i, action, target, cleanup = false) {
   const res = await fetch(url, {
     ...options(), method: 'POST', headers: { origin, 'content-type': 'application/json' },
-    body: JSON.stringify({ protocol: 2, ...seats[i], action, code, round, revision, ballot, target })
+    body: JSON.stringify({ protocol: 3, ...seats[i], action, code, round, revision, ballot, target })
   })
   check(res.ok, action + ' returned HTTP ' + res.status)
   const raw = await res.text()
@@ -91,13 +91,32 @@ async function test() {
   for (const i of seats.keys()) if (i !== out) await send(i, 'cast', ids[i === spy ? caller : spy])
   const caught = (await send(out, 'state')).result
   check(caught?.reason === 'caught' && caught.spy === ids[spy] && caught.location === place && caught.winner === 'group', 'Spy capture failed')
-  for (const correct of [true, false]) {
+  for (const approve of [true, false]) {
     await send(0, 'reset')
     const next = await deal(ids)
-    await send(next.spy, 'guess', correct ? next.place.toLowerCase() : 'Imaginary sky port')
-    const { result } = await send((next.spy + 1) % seats.length, 'state')
+    const [first, second, last] = [...seats.keys()].filter(i => i !== next.spy)
+    if (approve) {
+      // The eliminated guest breaks a split decision.
+      await send(first, 'vote')
+      for (const i of seats.keys()) await send(i, 'cast', ids[i === last ? first : last])
+      check((await send(last, 'state')).players.find(p => p.id === ids[last]).out, 'Missing spectator')
+    }
+    const guess = approve ? 'The local ' + next.place : next.place
+    const start = await send(next.spy, 'guess', guess)
+    check(start.phase === 'review' && start.review.eligible === 3 && !start.review.canJudge &&
+      start.review.location === next.place && start.review.guess === guess, 'Guess not submitted for review')
+    await send(first, 'judge', 'accept')
+    const other = await send(second, 'state')
+    check(other.review.submitted === 1 && !other.review.myDecision && !other.review.decisions, 'Vote privacy failed')
+    await send(second, 'judge', 'reject')
+    const deciding = await send(last, 'state')
+    check(deciding.review.canJudge && deciding.remainingMs === start.remainingMs, 'Missing vote or clock ran during review')
+    await send(last, 'judge', approve ? 'accept' : 'reject')
+    const { result } = await send(next.spy, 'state')
     check(result?.reason === 'guess' && result.spy === ids[next.spy] && result.location === next.place &&
-      result.guess && result.winner === (correct ? 'spy' : 'group'), 'Incorrect result for typed guess')
+      result.guess === guess && result.winner === (approve ? 'spy' : 'group') &&
+      result.review?.accepted === (approve ? 2 : 1) && result.review?.rejected === (approve ? 1 : 2),
+      'Incorrect result for group decision')
   }
 }
 
@@ -117,4 +136,4 @@ try {
     for (let i = joined - 1; i >= 0; i--) await attempt(i, 'leave')
   }
 }
-if (!process.exitCode) console.log('PASS Pages CORS, timed four-player deals, guest voting, elimination, capture, both spy guesses and cleanup.')
+if (!process.exitCode) console.log('PASS Pages CORS, timed four-player deals, guest voting, elimination, capture, spectator judgement, both majorities and cleanup.')

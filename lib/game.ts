@@ -1,4 +1,4 @@
-import type { Card, Command, Phase, Result, Tally, View } from "./types";
+import type { Card, Command, Decision, Phase, Result, Tally, View } from "./types";
 
 export const places = [
   "Airport", "Aquarium", "Art gallery", "Bakery", "Bank", "Barber shop", "Beach", "Bookshop",
@@ -42,9 +42,10 @@ type Deal = {
   started?: number; result?: Result;
   ballot: number; out: string[]; deadline?: number; paused?: number;
   calledBy?: string; runoff?: string[]; lastVote?: Tally;
+  review?: {guess: string; decisions: Record<string, Decision>};
 };
 export type Room = {
-  minutes?: number; round: number; phase: Phase; players: Player[]; host: string; rosterVersion: number;
+  groupReview?: boolean; minutes?: number; round: number; phase: Phase; players: Player[]; host: string; rosterVersion: number;
   recent: string[]; deal?: Deal;
 };
 function player(cmd: Command, now: number): Player {
@@ -55,7 +56,7 @@ function player(cmd: Command, now: number): Player {
 }
 export function createRoom(cmd: Command, now: number): Room {
   const leader = player(cmd, now);
-  return {minutes: 8, round: 0, phase: "lobby", players: [leader], host: leader.id, rosterVersion: 1, recent: []};
+  return {groupReview: cmd.protocol === 3, minutes: 8, round: 0, phase: "lobby", players: [leader], host: leader.id, rosterVersion: 1, recent: []};
 }
 function role(deal: Deal, id: string): Card {
   return deal.spy === id ? {spy: true} : {spy: false, location: deal.location};
@@ -72,6 +73,12 @@ export function validate(room: Room) {
   if (room.minutes && (d.out.includes(d.spy) || new Set(d.out).size !== d.out.length ||
       d.out.some(id => !ids.includes(id)) || (room.phase === "talk" && !Number.isFinite(d.deadline)) ||
       (room.phase === "vote" && (!d.paused || d.deadline !== undefined)))) throw new Error("Invalid round state");
+  if (room.phase === "review") {
+    if (!room.groupReview || !d.paused || d.deadline !== undefined || !d.review?.guess ||
+        Object.entries(d.review.decisions).some(([id, choice]) =>
+          id === d.spy || !ids.includes(id) || (choice !== "accept" && choice !== "reject")))
+      throw new Error("Invalid guess review");
+  }
   const cards = ids.map(id => role(d, id));
   if (cards.filter(c => c.spy).length !== 1 ||
       cards.filter(c => !c.spy && c.location === d.location).length !== ids.length - 1)
@@ -84,16 +91,29 @@ function tally(d: Deal) {
   const tied = Object.keys(counts).filter(id => counts[id] === high);
   return {counts, tied, accused: tied.length === 1 ? tied[0] : null};
 }
-// Exact words, ignoring case, accents, spacing and keyboard punctuation.
+// Only older clients still score by spelling. New guesses need at least one letter or number.
 function spelling(input: string) {
   return input.normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]/gu,"");
 }
 function finish(room: Room, reason: Result["reason"], guess?: string) {
   const d = room.deal!;
   const {counts, accused} = tally(d);
-  const win = reason === "time" || reason === "finalTwo" ||
-    (reason === "guess" && spelling(guess!) === spelling(d.location));
-  d.result = {counts, accused, spy: d.spy, location: d.location, guess, reason, winner: win ? "spy" : "group"};
+  let win = reason === "time" || reason === "finalTwo";
+  let review: Result["review"];
+  if (reason === "guess") {
+    if (room.groupReview) {
+      const votes = Object.values(d.review!.decisions);
+      if (votes.length !== room.players.length - 1) throw new Error("Incomplete guess review");
+      const accepted = votes.filter(choice => choice === "accept").length;
+      review = {accepted, rejected: votes.length - accepted};
+      win = accepted > review.rejected;
+      guess = d.review!.guess;
+      delete d.review;
+    } else {
+      win = spelling(guess!) === spelling(d.location);
+    }
+  }
+  d.result = {counts, accused, spy: d.spy, location: d.location, guess, review, reason, winner: win ? "spy" : "group"};
   room.phase = "result";
 }
 
@@ -159,9 +179,9 @@ export function move(room: Room, revision: number, cmd: Command, now: number): b
   const d = room.deal;
   const changed = "The game has moved on. Check the current round.";
   if (["start", "remove", "reset", "duration"].includes(action)) requireGame(host, "Only the host can do that.", 403);
-  if (d?.out?.includes(p.id) && action !== "reset" && action !== "claim")
-    throw new GameError("Spectators can watch until the next round.", 403);
-  if (room.minutes && d && ["vote","guess","cast"].includes(action))
+  if (d?.out?.includes(p.id) && !["reset","claim","judge"].includes(action))
+    throw new GameError("Spectators can only vote on the spy’s guess.", 403);
+  if (room.minutes && d && ["vote","guess","cast","judge"].includes(action))
     requireGame(cmd.ballot === d.ballot, "Voting has moved on.");
   p.active = now;
   switch (action) {
@@ -192,7 +212,6 @@ export function move(room: Room, revision: number, cmd: Command, now: number): b
       requireGame(players.length >= 3 && players.length <= 20, "You need 3–20 players to start.");
       requireGame(!players.some(p => away(p, now)), "Wait for away players to reconnect or remove them.");
       const location = pick(places.filter(s => !room.recent.includes(s)));
-      if (cmd.protocol === 2) room.minutes ??= 8;
       room.deal = {spy: pick(players).id, location, first: pick(players).id, seen: [], ballots: {}, ballot: 0, out: []};
       room.round++;
       room.phase = "deal";
@@ -243,7 +262,25 @@ export function move(room: Room, revision: number, cmd: Command, now: number): b
       requireGame(p.id === d.spy, "Only the spy can guess.", 403);
       requireGame(typeof target === "string" && target.length <= 80 && spelling(target) &&
         !/[\p{Cc}\p{Cf}]/u.test(target), "Type a location of up to 80 characters.", 400);
-      finish(room, "guess", target.trim());
+      if (!room.groupReview) {
+        finish(room, "guess", target.trim());
+        break;
+      }
+      // Freeze the exact submitted text. Only a new round can start a new guess.
+      d.paused = d.deadline! - now;
+      delete d.deadline;
+      d.review = {guess: target.trim(), decisions: {}};
+      d.ballot++;
+      room.phase = "review";
+      break;
+    }
+    case "judge": {
+      requireGame(d?.review && room.phase === "review", changed);
+      requireGame(p.id !== d.spy, "The spy can’t vote on their own guess.", 403);
+      requireGame(target === "accept" || target === "reject", "Choose whether to accept the guess.", 400);
+      requireGame(!d.review.decisions[p.id], "Your decision is already in.");
+      d.review.decisions[p.id] = target;
+      if (Object.keys(d.review.decisions).length === players.length - 1) finish(room, "guess");
       break;
     }
     case "reset":
@@ -285,6 +322,15 @@ export function view(room: Room, code: string, revision: number, cmd: Command, n
       if (!room.minutes) data.elapsed = Math.max(0, now - d.started!);
     }
     if (room.phase === "vote") data.myVote = d.ballots[p.id];
+    if (room.phase === "review" && d.review) {
+      data.remainingMs = d.paused;
+      // No vote breakdown or other players’ choices until the decision is final.
+      data.review = {
+        spy: d.spy, location: d.location, guess: d.review.guess, canJudge: p.id !== d.spy,
+        eligible: room.players.length - 1, submitted: Object.keys(d.review.decisions).length,
+        myDecision: d.review.decisions[p.id]
+      };
+    }
     if (room.phase === "guess") {
       data.caught = d.spy;
       if (p.id === d.spy) data.locations = places;

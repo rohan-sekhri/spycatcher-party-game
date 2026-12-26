@@ -4,11 +4,11 @@ import type {
 } from "@cloudflare/workers-types";
 import { advance, createRoom, expiry, GameError, move, roomCode, validate, view } from "../lib/game";
 import type { Room } from "../lib/game";
-import type { Command } from "../lib/types";
+import { protocol, type Command } from "../lib/types";
 
 declare const WebSocketPair: typeof import("@cloudflare/workers-types").WebSocketPair;
 type Env = {DB: D1Database; LIVE: DurableObjectNamespace};
-type Connection = {code: string; token?: string; active: number};
+type Connection = {code: string; version?: number; token?: string; active: number};
 const pagesOrigin = "https://rohan-sekhri.github.io";
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
@@ -40,7 +40,7 @@ async function create(cmd: Command, db: D1Database) {
   const now = Date.now();
   const room = createRoom(cmd, now);
   // Older Pages clients keep their original rules during the two-stage rollout.
-  if (cmd.protocol !== 2) delete room.minutes;
+  if (cmd.protocol !== 2 && cmd.protocol !== protocol) delete room.minutes;
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = roomCode();
     const [, saved] = await db.batch([
@@ -59,10 +59,12 @@ export class RoomHub {
 
   async fetch(request: WorkerRequest) {
     if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-      const code = new URL(request.url).searchParams.get("room")!;
+      const params = new URL(request.url).searchParams;
+      const code = params.get("room")!;
+      const version = params.get("v") === String(protocol) ? protocol : 2;
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server);
-      server.serializeAttachment({code, active:0});
+      server.serializeAttachment({code, version, active:0});
       return new Response(null, {status:101, webSocket:client} as ResponseInit);
     }
     try {
@@ -79,7 +81,7 @@ export class RoomHub {
     }
     const token = session.token ?? message;
     try {
-      const snapshot = await this.sync({action:"state", code:session.code, protocol:2, token}, ws);
+      const snapshot = await this.sync({action:"state", code:session.code, protocol:session.version ?? 2, token}, ws);
       ws.send(JSON.stringify(snapshot));
     } catch (err) {
       const status = err instanceof GameError ? err.status : 503;
@@ -124,7 +126,9 @@ export class RoomHub {
       if (!row) throw new GameError("Room not found or expired. Check the code.", 404);
       const now = Date.now();
       const room: Room = JSON.parse(row.data);
-      if (Boolean(room.minutes) !== (cmd.protocol === 2))
+      // Keep older tabs playing together until GitHub Pages has updated.
+      const version = room.groupReview ? protocol : room.minutes ? 2 : 1;
+      if (version !== (cmd.protocol ?? 1))
         throw new GameError("This room uses a different game version. Refresh the game and create a new room.", 426);
       let rev = row.revision;
       // Persist everyone's presence in a single occasional write, so a phone
@@ -136,7 +140,7 @@ export class RoomHub {
       if (ws) {
         if (!member) throw new GameError("This seat is no longer available.", 403);
         returning = now - member.active > 60_000;
-        ws.serializeAttachment({code, token:cmd.token, active:now});
+        ws.serializeAttachment({code, version:cmd.protocol, token:cmd.token, active:now});
         member.active = now;
       }
       const expired = !!member && advance(room, now);

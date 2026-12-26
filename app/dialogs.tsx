@@ -49,12 +49,12 @@ function GuessPrompt({dialog, close}:{dialog:Extract<Dialog,{kind:"guess"}>; clo
   return <>
     <h2 id="dialog-title">Name the location</h2>
     <Countdown deadline={dialog.deadline}/>
-    <p>Submitting reveals you as the spy and shows everyone your guess. <b>You get one chance.</b> Get it right to win. A miss gives the group the win.</p>
+    <p>You get <b>one guess</b>. Revealing it identifies you as the spy and pauses the clock. Everyone else votes on whether it counts. You need a majority to win.</p>
     <label>Your guess
       <input aria-describedby="guess-hint" autoComplete="off" spellCheck={false} maxLength={80} value={text}
-        onChange={e=>setText(e.target.value)} placeholder="Type the full location name"/>
+        onChange={e=>setText(e.target.value)} placeholder="Type your guess"/>
     </label>
-    <small id="guess-hint">Capital letters, spacing and punctuation don’t matter.</small>
+    <small id="guess-hint">Different wording is fine if the group agrees.</small>
     <div className="pair">
       <button className="btn line" onClick={close}>Cancel</button>
       <button className="btn gold" disabled={!valid} onClick={()=>{close();dialog.confirm(guess)}}>Reveal guess</button>
@@ -85,7 +85,8 @@ export function Overlay({dialog, close}:{dialog:Dialog; close:()=>void}) {
             <li><b>Call a vote.</b> Any active player with a location card can start a ballot during questions. The clock pauses until everyone still playing, including the spy, votes privately. You can’t vote for yourself.</li>
             <li><b>Break a tie.</b> Whoever gets the most votes is out. A tie triggers sudden death. Everyone still playing votes again, choosing only from the tied players. Repeat until the tie breaks.</li>
             <li><b>Catch the spy.</b> Vote out the spy and the group wins. An innocent player who’s out watches in silence while the countdown resumes. If just two players remain, the spy wins immediately.</li>
-            <li><b>Playing as the spy?</b> Win by lasting until time runs out, or tap <b>Call a vote</b> to type the location. Submitting reveals you to everyone. Guess right and you win. Guess wrong and the group wins.</li>
+            <li><b>Playing as the spy?</b> Win by lasting until time runs out, or tap <b>Call a vote</b> to type the location. Revealing your guess identifies you as the spy and pauses the clock.</li>
+            <li><b>Judge the guess.</b> Everyone except the spy votes privately, including spectators. Compare the guess with the location. “Movie theatre” can count for “Cinema”. The spy needs more than half the votes. A tie goes to the group.</li>
           </ol>
           <button className="btn gold" onClick={close}>Got it</button>
         </> : dialog.kind === "share" ?

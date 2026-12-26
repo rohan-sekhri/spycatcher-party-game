@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import {advance, createRoom, GameError, move, validate, view} from "../lib/game.ts";
 
-function table(count) {
-  const people = Array.from({length: count}, (_, i) => ({protocol: 2, name: "Agent " + i, token: crypto.randomUUID()}));
+function table(count, protocol = 3) {
+  const people = Array.from({length: count}, (_, i) => ({protocol, name: "Agent " + i, token: crypto.randomUUID()}));
   const room = createRoom({action: "create", ...people[0]}, 0);
   let revision = 1, now = 0;
   function send(index, action, target, time = now, extra = {}) {
@@ -22,8 +22,8 @@ function table(count) {
 }
 
 // Choose roles by inspecting the deal so the tests work whichever player is the spy.
-function discussion(count = 5, minutes = 8, started = 1000) {
-  const game = table(count);
+function discussion(count = 5, minutes = 8, started = 1000, protocol = 3) {
+  const game = table(count, protocol);
   const {room, send, id, people} = game;
   send(0, "duration", String(minutes));
   send(0, "start");
@@ -95,12 +95,13 @@ console.log("PASS 9,000 rounds and " + cardsChecked + " cards across every group
 console.log("PASS deal validation, host-only duration, presence and host recovery.");
 
 {
-  const {send, spy, room, id, all, caller} = discussion();
+  const {send, spy, room, id, all, caller, regulars, started} = discussion(4, 1);
   for (const i of all) {
     const state = send(i, "state");
     assert.equal(state.mySpy, i === spy);
     assert.equal(state.card, undefined);
     assert.equal(state.result, undefined);
+    assert.equal(state.review, undefined);
     assert.equal(state.locations, undefined);
     assert(!JSON.stringify(state).includes(room.deal.location));
     assert(!state.players.some(p => "spy" in p || "token" in p));
@@ -109,7 +110,118 @@ console.log("PASS deal validation, host-only duration, presence and host recover
   assert.throws(() => send(spy, "vote"), GameError);
   for (const guess of [undefined, "", "   ", "...", "x".repeat(81)])
     assert.throws(() => send(spy, "guess", guess), GameError);
+  assert.throws(() => send(caller, "judge", "accept"), GameError);
   assert.equal(send(caller, "state").phase, "talk");
+  // Even with a single millisecond left, submitting a guess pauses the clock.
+  room.deal.location = "Cinema";
+  const guess = "Movie theatre";
+  const opened = send(spy, "guess", guess, started + 59999);
+  assert.equal(opened.phase, "review");
+  assert.equal(opened.ballot, 1);
+  assert.equal(opened.remainingMs, 1);
+  for (const i of all) {
+    const state = send(i, "state", undefined, started + 180000);
+    assert.equal(state.phase, "review");
+    assert.equal(state.remainingMs, 1);
+    assert.equal(state.result, undefined);
+    assert.equal(state.review.spy, id(spy));
+    assert.equal(state.review.location, "Cinema");
+    assert.equal(state.review.guess, guess);
+    assert.equal(state.review.canJudge, i !== spy);
+    assert.equal(state.review.eligible, 3);
+    assert.equal(state.review.submitted, 0);
+  }
+  assert.throws(() => send(spy, "guess", "Cinema"), GameError);
+  assert.throws(() => send(spy, "judge", "accept"), GameError);
+  assert.throws(() => send(caller, "vote"), GameError);
+  assert.throws(() => send(caller, "cast", id(spy)), GameError);
+  const [first, second, third] = regulars;
+  for (const target of [undefined, "", "maybe", "accept ", true])
+    assert.throws(() => send(first, "judge", target), GameError);
+  assert.throws(() => send(first, "judge", "accept", undefined, {ballot: 0}), GameError);
+  const mine = send(first, "judge", "accept");
+  assert.equal(mine.review.submitted, 1);
+  assert.equal(mine.review.myDecision, "accept");
+  assert.throws(() => send(first, "judge", "reject"), GameError);
+  for (const i of [second, third, spy]) {
+    const state = send(i, "state");
+    assert.equal(state.review.submitted, 1);
+    assert.equal(state.review.myDecision, undefined);
+    assert(!JSON.stringify(state).includes('"accept"'));
+    assert.equal(state.review.accepted, undefined);
+    assert.equal(state.review.rejected, undefined);
+  }
+  assert.equal(send(first, "state").review.myDecision, "accept");
+  // A majority cannot end the vote early. Every non-spy has a say.
+  assert.equal(send(second, "judge", "accept").phase, "review");
+  assert.equal(send(third, "judge", "reject").phase, "result");
+  for (const i of all) {
+    const {result} = send(i, "state");
+    assert.equal(result.winner, "spy");
+    assert.equal(result.reason, "guess");
+    assert.equal(result.spy, id(spy));
+    assert.equal(result.location, "Cinema");
+    assert.equal(result.guess, guess);
+    assert.deepEqual(result.review, {accepted: 2, rejected: 1});
+  }
+  assert.throws(() => send(first, "judge", "reject"), GameError);
+  assert.throws(() => send(spy, "guess", "Cinema"), GameError);
+  const reset = send(0, "reset");
+  assert.equal(reset.review, undefined);
+  assert.equal(reset.result, undefined);
+  // A delayed vote must fail even if a later round reuses the same ballot number.
+  send(0, "start");
+  for (const i of all) {
+    send(i, "peek");
+    send(i, "seen");
+  }
+  const newSpy = all.find(i => id(i) === room.deal.spy);
+  const judge = regulars.find(i => i !== newSpy);
+  const next = send(newSpy, "guess", "Library");
+  assert.equal(next.ballot, opened.ballot);
+  assert.throws(() => send(judge, "judge", "reject", undefined, {round: opened.round}), GameError);
+  assert.equal(send(judge, "state").review.submitted, 0);
+}
+{
+  // A literal match must still go through the group's decision.
+  const {send, spy, room, regulars} = discussion(4);
+  const exact = room.deal.location;
+  assert.equal(send(spy, "guess", exact).phase, "review");
+  send(regulars[0], "judge", "reject");
+  send(regulars[1], "judge", "accept");
+  const {result} = send(regulars[2], "judge", "reject");
+  assert.equal(result.guess, exact);
+  assert.equal(result.winner, "group");
+  assert.deepEqual(result.review, {accepted: 1, rejected: 2});
+}
+{
+  // Spectators cannot accuse, but their judgement still counts for a location guess.
+  const {send, spy, regulars, all, id, caller, room} = discussion(5);
+  const [spectator, third, fourth] = regulars.filter(i => i !== caller);
+  const first = send(caller, "vote");
+  for (const i of all) send(i, "cast", id(i === spectator ? spy : spectator));
+  assert(send(spectator, "state").players.find(p => p.id === id(spectator)).out);
+  assert.throws(() => send(spectator, "vote"), GameError);
+  const submitted = send(spy, "guess", room.deal.location);
+  assert.equal(submitted.ballot, first.ballot + 1);
+  assert.equal(submitted.review.eligible, 4);
+  assert.equal(send(spectator, "state").review.canJudge, true);
+  assert.throws(() => send(spectator, "judge", "accept", undefined, {ballot: first.ballot}), GameError);
+  send(caller, "judge", "accept");
+  send(third, "judge", "reject");
+  assert.equal(send(fourth, "judge", "accept").phase, "review");
+  const tied = send(spectator, "judge", "reject");
+  assert.equal(tied.phase, "result");
+  assert.equal(tied.result.winner, "group");
+  assert.equal(tied.result.reason, "guess");
+  assert.deepEqual(tied.result.review, {accepted: 2, rejected: 2});
+  assert.throws(() => send(spectator, "judge", "accept"), GameError);
+}
+console.log("PASS paused review, private decisions, synonyms, exact matches, spectator judgement and ties.");
+
+// Previously deployed clients keep their scoring rules in older rooms.
+{
+  const {send, spy, room, id, all} = discussion(5, 8, 1000, 2);
   // Use a known punctuation-heavy location to test typing on different keyboards.
   room.deal.location = "Dentist’s office";
   const guessed = send(spy, "guess", "  DENTIST's   OFFICE! ");
@@ -125,7 +237,7 @@ console.log("PASS deal validation, host-only duration, presence and host recover
   assert.throws(() => send(spy, "guess", "somewhere else"), GameError);
 }
 {
-  const {send, spy, id} = discussion();
+  const {send, spy, id} = discussion(5, 8, 1000, 2);
   const {result} = send(spy, "guess", "Somewhere else");
   assert.equal(result.reason, "guess");
   assert.equal(result.winner, "group");
@@ -133,7 +245,7 @@ console.log("PASS deal validation, host-only duration, presence and host recover
   assert.equal(result.spy, id(spy));
   assert.throws(() => send(spy, "guess", result.location), GameError);
 }
-console.log("PASS private roles, one typed spy guess, normalisation and immediate win or loss.");
+console.log("PASS automatic scoring in legacy protocol 2 rooms.");
 
 {
   const {send, id, all, spy, caller, regulars, room, started} = discussion(5, 5);

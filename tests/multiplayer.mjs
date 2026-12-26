@@ -19,7 +19,7 @@ const departed = player('Hana')
 let code, round = 0, ballot = 0, requests = 0
 
 async function post(p, action, extra = {}) {
-  const payload = { protocol: 2, action, ballot, token: p.token, ...(action === 'create' ? {} : { code }),
+  const payload = { protocol: 3, action, ballot, token: p.token, ...(action === 'create' ? {} : { code }),
     ...(['create', 'join'].includes(action) ? { name: p.name } : { round }), ...extra }
   const label = action + ' by ' + p.name
   requests++
@@ -212,8 +212,26 @@ async function play(outcome) {
     await denied(spy, 'cast', { target: innocent.id })
     await Promise.all(active.map(p => ok(p, 'cast', { target: p === spy ? caller.id : spy.id }, 5)))
   } else {
-    const target = outcome === 'correct' ? '  ' + location.toUpperCase() + '  ' : 'Imaginary sky port'
-    await ok(spy, 'guess', { target })
+    const target = outcome === 'correct' ? 'A local ' + location : location
+    const pending = await ok(spy, 'guess', { target })
+    verifyRoom(pending, 'review')
+    assert.equal(pending.ballot, ++ballot)
+    assert.equal(pending.review.location, location)
+    assert.equal(pending.review.guess, target)
+    assert(!pending.review.canJudge)
+    await denied(spy, 'judge', {target: 'accept'})
+    await denied(outsider, 'judge', {target: 'reject'})
+    await denied(caller, 'judge', {target: 'accept', ballot: ballot - 1})
+    await denied(spy, 'guess', {target: location})
+    const verdict = outcome === 'correct' ? 'accept' : 'reject'
+    const [a, ...others] = regulars
+    const concurrent = await Promise.all([1, 2].map(() => post(a, 'judge', {target: verdict})))
+    assert.equal(concurrent.filter(r => r.ok).length, 1)
+    assert.equal((await state(a)).review.myDecision, verdict)
+    const seen = (await state(spy)).review
+    assert.equal(seen.submitted, 1)
+    assert(!seen.myDecision && !seen.decisions)
+    await Promise.all(others.map((p, i) => ok(p, 'judge', {target: i === 0 ? 'reject' : verdict}, 5)))
   }
   await denied(spy, 'guess', { target: location })
   const results = await each(p => state(p))
@@ -224,7 +242,12 @@ async function play(outcome) {
     assert.equal(s.result.reason, outcome === 'caught' ? 'caught' : 'guess')
     assert.equal(s.result.winner, outcome === 'correct' ? 'spy' : 'group')
     if (outcome === 'caught') assert.equal(s.result.accused, spy.id)
-    else assert(s.result.guess)
+    else {
+      assert(s.result.guess)
+      assert.deepEqual(s.result.review, outcome === 'correct' ?
+        {accepted: 3, rejected: 1} : {accepted: 0, rejected: 4})
+      assert(!s.review && !s.result.decisions)
+    }
   }
   await denied(guest, 'reset')
   const reset = await ok(host, 'reset')
